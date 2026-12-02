@@ -216,5 +216,110 @@ teq 'grep -c "^A=" "$env"' '0'
 teq 'grep -c "^B=2" "$env"' '1'
 EOF
 
+group fwdrules <<'EOF'
+# Iran tunnels gre1..gre3 (gre3 without an IPv6 inner end), a foreign one, and
+# rules: two through gre1, one through gre1's IPv6 end, one via gre3, one custom.
+printf 'ROLE=iran\nREMOTE=2a01::1\nIN4_PEER=10.1.1.2\nIN6_PEER=fd01::2\n' >"$TUN_DIR/gre1.conf"
+printf 'ROLE=iran\nREMOTE=2a01::2\nIN4_PEER=10.2.2.2\nIN6_PEER=fd02::2\n' >"$TUN_DIR/gre2.conf"
+printf 'ROLE=iran\nREMOTE=2a01::3\nIN4_PEER=10.3.3.2\n' >"$TUN_DIR/gre3.conf"
+printf 'ROLE=iran\nREMOTE=2a01::4\nIN6_PEER=fd04::2\n' >"$TUN_DIR/gre4.conf"
+printf 'ROLE=foreign\nIN4_PEER=10.9.9.1\n' >"$TUN_DIR/gre9.conf"
+rules() { printf '443 10.1.1.2 443 tcp\n4040 10.1.1.2 8443 tcp,udp,proxy,check\n5000 10.3.3.2 5000 udp\n6000 fd01::2 6000 tcp\n7000 2001:db8::9 7000 tcp\n' >"$RULES"; }
+body() { grep -v '^#' "$RULES" | paste -sd";" -; }
+UFW="$RUNDIR/ufw"
+legacy_guard() { :; }; units_sync() { :; }; iface_exists() { return 0; }
+ufw_ports() { echo "$1 $2 $3" >>"$UFW"; }
+fwd_apply() { [[ -z "${FAIL_APPLY:-}" ]]; }
+HAVE_TTY=0 ASSUME_YES=0 IN_MENU=0
+rules
+orig=$(body)
+# move: only the destination address changes; ports, mapping and options stay
+t 'ARGS=(gre1 gre2 4040); cmd_fwd_move' 'Moved to tunnel gre2: 4040'
+teq 'body' '443 10.1.1.2 443 tcp;4040 10.2.2.2 8443 tcp,udp,proxy,check;5000 10.3.3.2 5000 udp;6000 fd01::2 6000 tcp;7000 2001:db8::9 7000 tcp'
+rules
+# all: everything through gre1 (also its IPv6 end), nothing else
+t 'ARGS=(gre1 gre2 all); cmd_fwd_move' 'Move all 3 rule(s) from tunnel gre1 to tunnel gre2'
+rules
+# a mix of IPv4 and IPv6 ends is named in the next steps
+t 'ARGS=(gre1 gre2 all); cmd_fwd_move | tr -s "\n " "  "' 'on all addresses (0.0.0.0 and ::), or on 10.2.2.2 and fd02::2'
+teq 'body' '443 10.2.2.2 443 tcp;4040 10.2.2.2 8443 tcp,udp,proxy,check;5000 10.3.3.2 5000 udp;6000 fd02::2 6000 tcp;7000 2001:db8::9 7000 tcp'
+rules
+t 'ARGS=(gre1 gre2 443 5000); cmd_fwd_move' 'Port 5000 goes to 10.3.3.2:5000, not through gre1'
+t 'ARGS=(gre1 gre2 7000); cmd_fwd_move' 'not through gre1'
+t 'ARGS=(gre1 gre2 8080); cmd_fwd_move' 'No rule on port 8080'
+t 'ARGS=(gre1 gre3 6000); cmd_fwd_move' 'IPv6 end of gre1, and gre3 has no IPv6 inner address'
+t 'ARGS=(gre1 gre4 443); cmd_fwd_move' 'IPv4 end of gre1, and gre4 has no valid IPv4 inner address'
+# ports that split to nothing are an error, never an empty "successful" move
+t 'ARGS=(gre1 gre2 ,); cmd_fwd_move' 'no port given'
+t 'O_PORTS=" , "; ARGS=(gre1 gre2); cmd_fwd_move' 'no port given'
+# --ports is accepted, but not together with ports after the tunnels
+t 'O_PORTS=all; ARGS=(gre1 gre2 443); cmd_fwd_move' 'not both'
+t 'ARGS=(gre1 gre2 all 443); cmd_fwd_move' 'all must be alone'
+t 'ARGS=(gre1 gre1 443); cmd_fwd_move' 'choose another tunnel'
+t 'ARGS=(gre1 gre9 443); cmd_fwd_move' 'not an Iran-side tunnel'
+t 'ARGS=(gre1 gre2); cmd_fwd_move' 'Which ports?'
+teq 'body' "$orig"
+t 'ARGS=(gre2 gre1 all); cmd_fwd_move' 'nothing to move'
+# a failed apply puts the old rules back
+t 'FAIL_APPLY=1; ARGS=(gre1 gre2 all); cmd_fwd_move' 'previous rules are back'
+teq 'body' "$orig"
+# remove all: refused without a yes, never mixed with ports
+t 'ARGS=(all); cmd_fwd_remove' 'needs a yes'
+t 'ARGS=(all 443); cmd_fwd_remove' 'either all or port numbers'
+teq 'body' "$orig"
+# a failed apply keeps the rules and the firewall openings
+t 'FAIL_APPLY=1 ASSUME_YES=1; ARGS=(all); cmd_fwd_remove' 'previous rules are back'
+teq 'body' "$orig"
+teq 'cat "$UFW" 2>/dev/null' ''
+t 'ASSUME_YES=1; ARGS=(ALL); cmd_fwd_remove' 'Removed: 443 4040 5000 6000 7000'
+teq 'body' ''
+teq 'paste -sd";" "$UFW"' 'delete 443 443 tcp;delete 4040 8443 tcp,udp,proxy,check;delete 5000 5000 udp;delete 6000 6000 tcp;delete 7000 7000 tcp'
+rules; rm -f "$UFW"
+t 'ARGS=(0443 9999); cmd_fwd_remove' 'Removed: 443'
+teq 'body' '4040 10.1.1.2 8443 tcp,udp,proxy,check;5000 10.3.3.2 5000 udp;6000 fd01::2 6000 tcp;7000 2001:db8::9 7000 tcp'
+# menu: the first tunnel with rules and the first other one are chosen; a port of
+# another tunnel is asked again, then "all" moves only gre1's rules
+rules
+answers=(5000 all) ans=0
+choose() { printf -v "$1" %s 1; }; confirm() { return 0; }
+ask() { printf -v "$1" %s "${answers[ans]}"; ans=$((ans + 1)); }
+t 'HAVE_TTY=1 IN_MENU=1; ARGS=(); cmd_fwd_move' 'Port 5000 goes to 10.3.3.2:5000, not through gre1'
+teq 'body' '443 10.2.2.2 443 tcp;4040 10.2.2.2 8443 tcp,udp,proxy,check;5000 10.3.3.2 5000 udp;6000 fd02::2 6000 tcp;7000 2001:db8::9 7000 tcp'
+rules
+# menu: "," is asked again (move and remove), Enter cancels without applying
+fwd_commit() { echo COMMIT; }
+answers=(, "") ans=0
+t 'HAVE_TTY=1 IN_MENU=1; ARGS=(); cmd_fwd_move' 'no port given'
+answers=(, "") ans=0
+t 'HAVE_TTY=1 IN_MENU=1; ARGS=(); cmd_fwd_move 2>&1 | grep -c COMMIT' '0'
+answers=(, "") ans=0
+t 'HAVE_TTY=1 IN_MENU=1; ARGS=(); cmd_fwd_remove' 'no port given'
+answers=(, "") ans=0
+t 'HAVE_TTY=1 IN_MENU=1; ARGS=(); cmd_fwd_remove 2>&1 | tail -n1' 'Nothing removed'
+answers=(, 443) ans=0
+t 'HAVE_TTY=1 IN_MENU=1; ARGS=(); cmd_fwd_move' 'Moved to tunnel gre2: 443'
+teq 'body' "$orig"
+EOF
+
+group fwddry <<'EOF'
+# --dry-run: the configs are built from the proposed rules, the rules file stays
+printf 'ROLE=iran\nIN4_PEER=10.1.1.2\n' >"$TUN_DIR/gre1.conf"
+printf 'ROLE=iran\nIN4_PEER=10.2.2.2\n' >"$TUN_DIR/gre2.conf"
+printf '443 10.1.1.2 443 tcp\n5353 10.1.1.2 5353 udp\n' >"$RULES"
+orig=$(cat "$RULES")
+legacy_guard() { :; }; units_sync() { :; }; iface_exists() { return 0; }; ufw_ports() { :; }
+ensure_haproxy() { :; }; claim_haproxy_cfg() { :; }; write_haproxy_dropin() { :; }; ensure_udp_engine() { :; }
+fwd_build() { gen_haproxy "$1/haproxy.cfg" 1; gen_udp "$1/udp.conf"; grep -hE "server fwd_|proxy_pass" "$1/haproxy.cfg" "$1/udp.conf" || true; }
+DRY=1 HAVE_TTY=0 ASSUME_YES=1 NO_COLOR=1; set_colors
+t 'ARGS=(gre1 gre2 443); cmd_fwd_move' 'server fwd_443 10.2.2.2:443'
+t 'ARGS=(gre1 gre2 all); cmd_fwd_move' 'proxy_pass 10.2.2.2:5353'
+t 'ARGS=(all); cmd_fwd_remove' 'install haproxy.cfg (0 TCP) and'
+t 'ARGS=(all); cmd_fwd_remove' '(0 UDP)'
+teq 'cat "$RULES"' "$orig"
+# rebuild (no commit) still reads the rules file
+t 'cmd_fwd_rebuild' 'server fwd_443 10.1.1.2:443'
+t 'cmd_fwd_rebuild' '(1 TCP)'
+EOF
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))
