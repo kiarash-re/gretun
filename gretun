@@ -2658,7 +2658,8 @@ fwd_verify() {
 # previous rules and configs (BACKUP_DIR, taken before the rules file changed)
 # are restored and reloaded.
 fwd_apply() {
-    fwd_load
+    # A dry-run commit writes no rules file: the proposed rules are only in memory.
+    (( ${FWD_KEEP_MEM:-0} )) || fwd_load
     local ntcp nudp tmp bk="${1:-}" rc=0
     ntcp=$(fwd_count tcp) nudp=$(fwd_count udp)
     if (( ntcp )); then ensure_haproxy || return 1; claim_haproxy_cfg || return 1; write_haproxy_dropin; fi
@@ -2708,7 +2709,7 @@ fwd_apply() {
 }
 # fwd_commit: writes the in-memory rules and applies them (rolls back on failure).
 fwd_commit() {
-    local prev="" bk=""
+    local prev="" bk="" FWD_KEEP_MEM="$DRY"
     if [[ -f "$RULES" ]]; then prev=$(cat "$RULES"); fi
     # The backup must hold the old rules, so it is taken before they are replaced.
     if (( ! DRY )); then bk=$(fwd_backup); fi
@@ -2864,7 +2865,7 @@ cmd_fwd_add() {
         ufw_ports allow "$pairs" "$opts"
         next_steps "On the foreign server the service must listen on port(s) $(awk '{print $2}' <<<"$pairs" | sort -nu | paste -sd, -) (on 0.0.0.0 or $dest)." \
             "If ufw is active there: ufw allow in on <its tunnel, e.g. gre1>" \
-            "Check here: 2) Port forwarding > 4) Status  (CLI: gretun fwd status)"
+            "Check here: 2) Port forwarding > 5) Status  (CLI: gretun fwd status)"
     else
         die "Could not apply the rules; the previous configuration is back."
     fi
@@ -2894,36 +2895,227 @@ cmd_fwd_list() {
         printf '%-8s %-9s %-*s %s\n' "${F_LISTEN[i]}" "$p" "$dw" "$(host_port "${F_IP[i]}" "${F_DPORT[i]}")" "${extra:--}"
     done
 }
+is_all() { [[ "${1,,}" == all ]]; }
+# port_list_bad WORD...: prints what is neither a port nor a lone "all"
+# (an empty list, e.g. from the input ",", is bad too)
+port_list_bad() {
+    local p
+    (( $# )) || { printf ' (no port given)'; return 0; }
+    if (( $# > 1 )); then for p in "$@"; do if is_all "$p"; then printf ' %s (all must be alone)' "$p"; return; fi; done; fi
+    (( $# == 1 )) && is_all "$1" && return 0
+    for p in "$@"; do valid_port "$p" || printf ' %s' "$p"; done
+}
 cmd_fwd_remove() {
-    local p list=("${ARGS[@]}") i
+    local p list=("${ARGS[@]}") i bad
     fwd_load
     (( ${#F_LISTEN[@]} )) || die "There are no rules."
     if (( ${#list[@]} == 0 )); then
         cmd_fwd_list
-        local a bad
+        local a
         while :; do
             printf '\n'
-            ask a "Ports to remove, e.g. 443,8443 (Enter = cancel)"
+            ask a "Ports to remove, e.g. 443,8443, or all (Enter = cancel)"
             [[ -n "$a" ]] || { info "Nothing removed."; return 0; }
             mapfile -t list < <(split_list "$a")
-            bad=""
-            for p in "${list[@]}"; do valid_port "$p" || bad+=" $p"; done
+            bad=$(port_list_bad "${list[@]}")
             [[ -n "$bad" ]] || break
             (( HAVE_TTY && ! ASSUME_YES )) || die "Invalid port(s):$bad"
-            warn "Not a port number:$bad"
+            warn "Ports are 1-65535, or all on its own:$bad"
         done
+    else
+        bad=$(port_list_bad "${list[@]}")
+        # "all" next to ports is never guessed at: it would remove more than asked.
+        [[ "$bad" != *"(all must be alone)"* ]] || die "Use either all or port numbers, not both:$bad"
     fi
-    local removed=""
+    if (( ${#list[@]} == 1 )) && is_all "${list[0]}"; then
+        list=()
+        for i in $(fwd_sorted); do list+=("${F_LISTEN[i]}"); done
+        section "Remove all ${#list[@]} forwarding rule(s)"
+        for i in $(fwd_sorted); do
+            printf '  port %-6s -> %s  (%s)\n' "${F_LISTEN[i]}" "$(host_port "${F_IP[i]}" "${F_DPORT[i]}")" "${F_OPTS[i]//,/, }"
+        done
+        hint "The forwarder stays installed; to remove it too: Uninstall the forwarder (gretun fwd uninstall)."
+        confirm "Remove all ${#list[@]} forwarding rule(s)?" N || { info "Nothing removed."; return 0; }
+    fi
+    local removed="" gone=()
     for p in "${list[@]}"; do
         valid_port "$p" || { warn "Not a port number: $p"; continue; }
         i=$(fwd_find "$((10#$p))") || { warn "No rule on port $p."; continue; }
-        ufw_ports delete "${F_LISTEN[i]} ${F_DPORT[i]}" "${F_OPTS[i]}"
+        gone+=("${F_LISTEN[i]} ${F_DPORT[i]} ${F_OPTS[i]}")
         fwd_del "$((10#$p))"
-        removed+=" $p"
+        removed+=" $((10#$p))"
     done
     [[ -n "$removed" ]] || return 0
     fwd_commit || die "Could not apply; the previous rules are back."
+    # Firewall openings are closed only once the rules are really gone.
+    for p in "${gone[@]}"; do ufw_ports delete "${p% *}" "${p##* }"; done
     ok "Removed:$removed"
+}
+# Rules through Iran-side tunnel NAME: their destination is its foreign inner IP.
+fwd_through() {  # fwd_through NAME -> F_* indices, sorted by port
+    local i p4 p6
+    p4=$(conf_val "$TUN_DIR/$1.conf" IN4_PEER) p6=$(conf_val "$TUN_DIR/$1.conf" IN6_PEER)
+    for i in $(fwd_sorted); do
+        if { [[ -n "$p4" ]] && same_ip "${F_IP[i]}" "$p4"; } || { [[ -n "$p6" ]] && same_ip "${F_IP[i]}" "$p6"; }; then
+            printf '%s\n' "$i"
+        fi
+    done
+}
+# The new destination of rule I: TO's foreign end of the same address family
+# (rules made by gretun use the IPv4 one; imported ones may use the IPv6 one).
+# Fails with 6 or 4 when TO has no valid foreign end of that family.
+fwd_move_ip() {  # fwd_move_ip I FROM TO
+    local p
+    p=$(conf_val "$TUN_DIR/$2.conf" IN6_PEER)
+    if [[ -n "$p" ]] && same_ip "${F_IP[$1]}" "$p"; then
+        p=$(conf_val "$TUN_DIR/$3.conf" IN6_PEER)
+        is_ipv6 "$p" || return 6
+        norm_ip "$p"
+    else
+        p=$(conf_val "$TUN_DIR/$3.conf" IN4_PEER)
+        is_ipv4 "$p" || return 4
+        printf '%s' "$p"
+    fi
+}
+iran_tunnels() {
+    local n
+    for n in $(tun_list); do [[ "$(conf_val "$TUN_DIR/$n.conf" ROLE)" == iran ]] && printf '%s\n' "$n"; done
+    return 0
+}
+# fwd move [FROM] [TO] [PORT...|all]: rules through tunnel FROM go through TO.
+# Listen port, destination port, protocol and options stay; rules to any other
+# destination are never touched.
+cmd_fwd_move() {
+    legacy_guard
+    local src="${ARGS[0]:-}" dst="${ARGS[1]:-}" a p i n nip rc bad="" err_msg moved="" given=0 addrs
+    local -a list=() tuns=() cand=() labels=() via=() sel=() newip=()
+    local use="Usage: gretun fwd move FROM_TUNNEL TO_TUNNEL PORT...|all  (or --ports 443,8443|all)"
+    # Ports come after the tunnels or with --ports; both at once is ambiguous.
+    if (( ${#ARGS[@]} > 2 )) && [[ -n "$O_PORTS" ]]; then die "Give the ports either after the tunnels or with --ports, not both."; fi
+    if (( ${#ARGS[@]} > 2 )); then
+        given=1
+        for a in "${ARGS[@]:2}"; do mapfile -t -O "${#list[@]}" list < <(split_list "$a"); done
+    elif [[ -n "$O_PORTS" ]]; then
+        given=1
+        mapfile -t list < <(split_list "$O_PORTS")
+    fi
+    mapfile -t tuns < <(iran_tunnels)
+    (( ${#tuns[@]} >= 2 )) || die "Moving rules needs two Iran-side tunnels (this server has ${#tuns[@]})."
+    fwd_load
+    (( ${#F_LISTEN[@]} )) || die "There are no rules."
+    if [[ -n "$src" ]]; then
+        [[ " ${tuns[*]} " == *" $src "* ]] || die "$src is not an Iran-side tunnel here. Tunnels: ${tuns[*]}"
+    else
+        for n in "${tuns[@]}"; do
+            mapfile -t via < <(fwd_through "$n")
+            (( ${#via[@]} )) || continue
+            cand+=("$n") labels+=("$n|${#via[@]} port(s), to $(conf_val "$TUN_DIR/$n.conf" IN4_PEER)")
+        done
+        (( ${#cand[@]} )) || die "No rule goes through an Iran-side tunnel."
+        if (( ${#cand[@]} == 1 )); then
+            src="${cand[0]}"
+            if (( IN_MENU )); then info "Moving from tunnel $src (the only one with rules)."; fi
+        else
+            (( HAVE_TTY && ! ASSUME_YES )) || die "$use"
+            choose i "Move rules from which tunnel?" "${labels[@]}"
+            (( i > 0 )) || exit 0
+            src="${cand[i - 1]}"
+        fi
+    fi
+    if [[ -n "$dst" ]]; then
+        [[ " ${tuns[*]} " == *" $dst "* ]] || die "$dst is not an Iran-side tunnel here. Tunnels: ${tuns[*]}"
+        [[ "$dst" != "$src" ]] || die "The rules already go through $src: choose another tunnel."
+    else
+        cand=() labels=()
+        for n in "${tuns[@]}"; do
+            [[ "$n" != "$src" ]] || continue
+            cand+=("$n") labels+=("$n|to $(conf_val "$TUN_DIR/$n.conf" IN4_PEER) (foreign server $(conf_val "$TUN_DIR/$n.conf" REMOTE))")
+        done
+        if (( ${#cand[@]} == 1 )); then
+            dst="${cand[0]}"
+            if (( IN_MENU )); then info "Moving to tunnel $dst (the only other Iran-side tunnel)."; fi
+        else
+            (( HAVE_TTY && ! ASSUME_YES )) || die "$use"
+            choose i "Move the rules to which tunnel?" "${labels[@]}"
+            (( i > 0 )) || exit 0
+            dst="${cand[i - 1]}"
+        fi
+    fi
+    mapfile -t via < <(fwd_through "$src")
+    (( ${#via[@]} )) || { info "No rule goes through tunnel $src; nothing to move."; return 0; }
+    while :; do
+        if (( ! given )); then
+            (( HAVE_TTY && ! ASSUME_YES )) || die "Which ports? $use"
+            section "Rules through tunnel $src"
+            for i in "${via[@]}"; do
+                printf '  port %-6s -> %s  (%s)\n' "${F_LISTEN[i]}" "$(host_port "${F_IP[i]}" "${F_DPORT[i]}")" "${F_OPTS[i]//,/, }"
+            done
+            printf '\n'
+            ask a "Ports to move to $dst, e.g. 443,8443, or all (Enter = cancel)"
+            [[ -n "$a" ]] || { info "Nothing moved."; return 0; }
+            mapfile -t list < <(split_list "$a")
+        fi
+        err_msg="" sel=() newip=()
+        bad=$(port_list_bad "${list[@]}")
+        if [[ -n "$bad" ]]; then
+            err_msg="Ports are 1-65535, or all on its own:$bad"
+        elif (( ${#list[@]} == 1 )) && is_all "${list[0]}"; then
+            sel=("${via[@]}")
+        else
+            for p in "${list[@]}"; do
+                if ! i=$(fwd_find "$((10#$p))"); then err_msg+=" No rule on port $p."; continue; fi
+                [[ " ${sel[*]} " == *" $i "* ]] && continue
+                if [[ " ${via[*]} " != *" $i "* ]]; then
+                    err_msg+=" Port $p goes to $(host_port "${F_IP[i]}" "${F_DPORT[i]}"), not through $src."
+                    continue
+                fi
+                sel+=("$i")
+            done
+        fi
+        if [[ -z "$err_msg" ]]; then
+            for i in "${sel[@]}"; do
+                rc=0
+                nip=$(fwd_move_ip "$i" "$src" "$dst") || rc=$?
+                case "$rc" in
+                    0) newip+=("$nip") ;;
+                    6) err_msg+=" Port ${F_LISTEN[i]} goes to the IPv6 end of $src, and $dst has no IPv6 inner address (IN6_PEER)." ;;
+                    *) err_msg+=" Port ${F_LISTEN[i]} goes to the IPv4 end of $src, and $dst has no valid IPv4 inner address (IN4_PEER)." ;;
+                esac
+            done
+        fi
+        # Never an empty move: there is always at least one rule here.
+        [[ -n "$err_msg" ]] || (( ${#sel[@]} )) || err_msg="No port given."
+        [[ -n "$err_msg" ]] || break
+        (( HAVE_TTY && ! ASSUME_YES && ! given )) || die "${err_msg# } Nothing was moved."
+        warn "${err_msg# }"
+        list=()
+    done
+    if (( ${#sel[@]} == ${#via[@]} )); then
+        section "Move all ${#sel[@]} rule(s) from tunnel $src to tunnel $dst"
+    else
+        section "Move ${#sel[@]} of ${#via[@]} rule(s) from tunnel $src to tunnel $dst"
+    fi
+    for n in "${!sel[@]}"; do
+        i="${sel[n]}"
+        printf '  port %-6s %s -> %s  (%s)\n' "${F_LISTEN[i]}" "$(host_port "${F_IP[i]}" "${F_DPORT[i]}")" \
+            "$(host_port "${newip[n]}" "${F_DPORT[i]}")" "${F_OPTS[i]//,/, }"
+    done
+    iface_exists "$dst" || warn "Tunnel $dst is not up right now: these ports work again only once it is."
+    confirm "Move?" Y || { info "Nothing moved."; return 0; }
+    for n in "${!sel[@]}"; do
+        i="${sel[n]}"
+        F_IP[i]="${newip[n]}"
+        moved+=" ${F_LISTEN[i]}"
+    done
+    fwd_commit || die "Could not apply; the previous rules are back."
+    ok "Moved to tunnel $dst:$moved"
+    # A rule keeps its address family, so the new ends can be IPv4, IPv6 or both.
+    addrs=$(printf '%s\n' "${newip[@]}" | sort -u | paste -sd' ' -)
+    if [[ "$addrs" == *' '* ]]; then addrs="on all addresses (0.0.0.0 and ::), or on ${addrs// / and }"
+    elif is_ipv6 "$addrs"; then addrs="on :: or $addrs"
+    else addrs="on 0.0.0.0 or $addrs"; fi
+    next_steps "On the foreign server behind $dst the service must listen on port(s) $(for i in "${sel[@]}"; do printf '%s\n' "${F_DPORT[i]}"; done | sort -nu | paste -sd, -) ($addrs)." \
+        "Check here: 2) Port forwarding > 5) Status  (CLI: gretun fwd status)"
 }
 cmd_fwd_status() {
     local i p proto st tot_in=0 tot_out=0 conns b_in b_out reach sk
@@ -4894,7 +5086,9 @@ menu_fwd() {
         choose c "2) Port forwarding (Iran port -> foreign server)" \
             "$(mi "$ST_IRAN" "Add ports" "through a tunnel" "needs an Iran-side tunnel")" \
             "$(mi "$ST_FWD" "List rules" "" "no rules yet")" \
-            "$(mi "$ST_FWD" "Remove ports" "" "no rules yet")" \
+            "$(mi "$ST_FWD" "Remove ports" "some, or all" "no rules yet")" \
+            "$(mi "$(( ST_FWD && ST_IRAN >= 2 ))" "Move ports to another tunnel" "same ports and options" \
+                "$( (( ST_FWD )) && printf 'needs two Iran-side tunnels' || printf 'no rules yet')")" \
             "$(mi "$ST_FWD" "Status" "services, connections, traffic" "no rules yet")" \
             "$(mi "$ST_FWD" "Live monitor" "speed per port, Ctrl+C stops" "no rules yet")" \
             "$(mi "$ST_FWD" "Rebuild configs" "from the rules file" "no rules yet")" \
@@ -4902,8 +5096,8 @@ menu_fwd() {
         ARGS=()
         case "$c" in
             0) return 0 ;; 1) run_action cmd_fwd_add ;; 2) run_action cmd_fwd_list ;; 3) run_action cmd_fwd_remove ;;
-            4) run_action cmd_fwd_status ;; 5) ( cmd_fwd_monitor ) || true ;; 6) run_action cmd_fwd_rebuild ;;
-            7) run_action cmd_fwd_uninstall ;;
+            4) run_action cmd_fwd_move ;; 5) run_action cmd_fwd_status ;; 6) ( cmd_fwd_monitor ) || true ;;
+            7) run_action cmd_fwd_rebuild ;; 8) run_action cmd_fwd_uninstall ;;
         esac
     done
 }
@@ -5057,7 +5251,10 @@ Usage: gretun                         interactive menu
 
 2) Port forwarding (Iran port -> foreign server)
   fwd add --ports 443,8443|4040=443 [--dest TUNNEL_INNER_IP] [--proto tcp|udp|both] [--proxy] [--check]
-  fwd list | remove PORT... | status | monitor [--interval 2] | rebuild | uninstall [--purge]
+  fwd list | remove PORT...|all | status | monitor [--interval 2] | rebuild | uninstall [--purge]
+  fwd move FROM_TUNNEL TO_TUNNEL PORT...|all   (or: --ports 443,8443|all)
+                                     Iran server: the rules go through the other tunnel
+                                     (same ports, protocol and options)
 
 3) PasarGuard WireGuard node via GRE
   pg setup [--node NAME|--node-dir /opt/NAME] [--tunnel gre1] --v4 10.0.0.0/16 [--v6 fd10:10::/64]
@@ -5176,6 +5373,7 @@ main() {
         fwd|forward|forwarder|f)
             case "$sub" in
                 add) self_install; cmd_fwd_add ;; list|"") cmd_fwd_list ;; remove|rm|del) cmd_fwd_remove ;;
+                move|mv) cmd_fwd_move ;;
                 status) cmd_fwd_status ;; monitor) exec 9>&-; cmd_fwd_monitor ;; rebuild) cmd_fwd_rebuild ;;
                 uninstall) cmd_fwd_uninstall ;;
                 *) die "Unknown: gretun fwd $sub" ;;

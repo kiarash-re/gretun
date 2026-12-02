@@ -137,11 +137,12 @@ Enter on an empty key or port prompt cancels.
 | | 9 Import a tunnel | Hand-made `gre1`, or haproxy-forwarder |
 | | 10 Alerts (ntfy) | ntfy URL for tunnel down/up messages |
 | **2) Port forwarding** | 1 Add ports | Tunnel (asked only if there are several), ports, TCP/UDP, PROXY v2, health check |
-| | 2 List / 3 Remove | Shows or removes rules |
-| | 4 Status | Services, listening ports, connections, traffic, whether the destination is reachable |
-| | 5 Live monitor | Per-port rates every N seconds |
-| | 6 Rebuild configs | Regenerates the configs from the rules file |
-| | 7 Uninstall the forwarder | Removes rules and services (restores the original `haproxy.cfg`) |
+| | 2 List / 3 Remove | Shows or removes rules; at the remove prompt `all` removes every rule (asks first) |
+| | 4 Move ports to another tunnel | Iran server with two tunnels: the chosen ports (or `all`) of one tunnel go through the other; listen port, destination port, protocol and options stay |
+| | 5 Status | Services, listening ports, connections, traffic, whether the destination is reachable |
+| | 6 Live monitor | Per-port rates every N seconds |
+| | 7 Rebuild configs | Regenerates the configs from the rules file |
+| | 8 Uninstall the forwarder | Removes rules and services (restores the original `haproxy.cfg`) |
 | **3) PasarGuard node** | 1 Iran: set up the node | Edits `.env`, restarts the node, adds IPv6 policy routing, prints an exit key |
 | | 2 Foreign: add the exit | Paste the exit key: forwarding, NAT, return routes |
 | | *Advanced settings* | Both steps offer them (default: no): routing table and WireGuard interface on Iran, WAN interface(s) on the foreign server |
@@ -217,6 +218,23 @@ gretun fwd monitor --interval 2
 ```bash
 gretun fwd remove 8443
 ```
+```bash
+gretun fwd remove all
+```
+```bash
+gretun fwd move gre1 gre2 443 8443
+```
+```bash
+gretun fwd move gre1 gre2 all
+```
+
+`fwd remove all` lists every rule and asks before removing them (`-y` in scripts); the forwarder
+itself stays installed. `fwd move FROM TO` sends rules that go through tunnel FROM through
+tunnel TO instead: only the destination address becomes TO's foreign end, so ports, `4040=443`
+mappings, TCP/UDP, PROXY v2 and health checks stay. `all` means every rule through FROM; rules
+to any other destination are not touched. The ports can also be given as `--ports 443,8443` or
+`--ports all` (not both ways at once). A port that does not go through FROM is refused and
+nothing changes. If the new rules do not come up, the previous ones are put back.
 ```bash
 gretun fwd uninstall --purge
 ```
@@ -533,7 +551,8 @@ gretun tunnel import manual --if gre1 --role iran
   - ۱۰. هشدار ntfy
 - **۲) فوروارد پورت از داخل تونل** (پورت سرور ایران به سرور خارج)
   - افزودن پورت
-  - لیست و حذف
+  - لیست و حذف (برای حذف همه‌ی پورت‌ها `all` بنویسید؛ قبلش تأیید می‌گیرد)
+  - انتقال پورت‌ها به تونل دیگر (وقتی دو تونل سمت ایران دارید): پورت‌های انتخابی یا `all`، با همان پورت‌ها، پروتکل و تنظیمات. از خط فرمان: `gretun fwd move gre1 gre2 all`
   - وضعیت (سرویس‌ها، اتصال‌ها، ترافیک)
   - مانیتور زنده
   - ساخت دوباره‌ی کانفیگ
